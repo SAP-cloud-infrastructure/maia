@@ -67,7 +67,7 @@ const TableTab: FC<TableTabProps> = ({ panelIdx, retriggerIdx, expr }) => {
               setVisualizer({
                 idx: panelIdx,
                 visualizer: { ...visualizer, endTime: time },
-              })
+              }),
             )
           }
         />

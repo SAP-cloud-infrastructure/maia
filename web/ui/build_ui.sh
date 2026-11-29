@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2025 SAP SE or an SAP affiliate company
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds the Maia React UI (mantine-ui fork of Prometheus v3.11.2).
+# Builds the Maia React UI (mantine-ui fork of Prometheus v3.16.0).
 # Output: web/ui/static/mantine-ui/
 #
 # Usage:
@@ -20,14 +20,15 @@ export npm_config_confirm_modules_purge=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATIC_DIR="${SCRIPT_DIR}/static"
+cd "${SCRIPT_DIR}"
 
 # Bootstrap pnpm if it is not already on PATH, using the exact version pinned in
 # web/ui/package.json ("packageManager") so --frozen-lockfile below stays
 # deterministic. The GitHub Actions runner's Node bundles corepack. Alpine's
 # nodejs package does not, so the Docker build falls back to npm. Do not add
-# Alpine's pnpm package to the image: it tracks pnpm 11, which refuses to
-# switch to the pinned 10.x ("Cannot verify the identity of the
-# @pnpm/exe.linux-x64 native binary").
+# Alpine's pnpm package to the image: its packaged version can differ from the
+# pinned packageManager version in web/ui/package.json and fail self-switching
+# ("Cannot verify the identity of the @pnpm/exe.linux-x64 native binary").
 if ! command -v pnpm >/dev/null 2>&1; then
   if command -v corepack >/dev/null 2>&1; then
     echo ">> pnpm not found — bootstrapping via corepack"

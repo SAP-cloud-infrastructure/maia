@@ -18,8 +18,8 @@ described below.
 ```
 UPSTREAM_REPO=https://github.com/prometheus/prometheus
 UPSTREAM_VERSION=v3.16.0
-UPSTREAM_SHA=2a20609389fa1f0221e4fa8f6c7e1e4817b5c284
-SYNCED_ON=2025-08-13
+UPSTREAM_SHA=e2e28adeee2c5883d000fc82aca6008cfbf7e96d
+SYNCED_ON=2026-11-29
 ```
 
 ## What was forked
