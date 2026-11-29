@@ -78,6 +78,12 @@
         ".github/workflows/codeql.yaml"
       ],
       "enabled": false
+    },
+    {
+      "matchFileNames": [
+        "web/ui/UPSTREAM.md"
+      ],
+      "groupName": "Prometheus UI upstream"
     }
   ],
   "customManagers": [

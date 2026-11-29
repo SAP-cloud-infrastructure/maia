@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2025 SAP SE or an SAP affiliate company
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds the Maia React UI (mantine-ui fork of Prometheus v3.11.2).
+# Builds the Maia React UI (mantine-ui fork of Prometheus v3.16.0).
 # Output: web/ui/static/mantine-ui/
 #
 # Usage:
@@ -20,6 +20,7 @@ export npm_config_confirm_modules_purge=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATIC_DIR="${SCRIPT_DIR}/static"
+cd "${SCRIPT_DIR}"
 
 # Bootstrap pnpm if it is not already on PATH, using the exact version pinned in
 # web/ui/package.json ("packageManager") so --frozen-lockfile below stays

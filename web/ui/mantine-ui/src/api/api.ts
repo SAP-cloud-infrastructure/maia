@@ -76,7 +76,7 @@ const createQueryFn =
         {
           cache: "no-store",
           signal,
-        }
+        },
       );
 
       if (
@@ -101,7 +101,7 @@ const createQueryFn =
         throw new Error(
           apiRes.error !== undefined
             ? apiRes.error
-            : 'missing "error" field in response JSON'
+            : 'missing "error" field in response JSON',
         );
       }
 
@@ -155,7 +155,6 @@ const withProjectID = (
   }
   return { ...params, project_id: projectID };
 };
-
 /**
  * Queries the API, optionally selecting a response with its request metadata.
  * Deferred params receive the fetch start time in milliseconds and require an explicit key.

@@ -3,5 +3,7 @@ packages:
   - module/*
 
 allowBuilds:
+  # The platform packages are prebuilt, so source compilation is intentionally disabled.
+  '@parcel/watcher': false
   esbuild: true
   unrs-resolver: true

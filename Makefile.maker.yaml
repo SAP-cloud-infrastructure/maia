@@ -80,6 +80,14 @@ renovate:
         - 'UPSTREAM_VERSION=(?<currentValue>v\d+\.\d+\.\d+)'
       depNameTemplate: prometheus/prometheus
       datasourceTemplate: github-releases
+  # Keep UPSTREAM.md out of the "External dependencies" group so Renovate opens
+  # a standalone, non-automerged notification PR whenever Prometheus releases.
+  # (go-makefile-maker omits `groupName: null` and `automerge: false` via
+  # omitempty, so a dedicated groupName overrides the catch-all group.)
+  packageRules:
+    - matchFileNames:
+        - web/ui/UPSTREAM.md
+      groupName: Prometheus UI upstream
 
 reuse:
   annotations:
@@ -92,7 +100,7 @@ reuse:
       SPDX-FileCopyrightText: SAP SE or an SAP affiliate company
       SPDX-License-Identifier: Apache-2.0
     # Upstream Prometheus mantine-ui — forked from
-    # https://github.com/prometheus/prometheus at v3.11.2. Copyright is held by
+    # https://github.com/prometheus/prometheus at v3.16.0. Copyright is held by
     # The Prometheus Authors (not asserted by SAP), Apache-2.0.
     - paths:
       - web/ui/README.md
