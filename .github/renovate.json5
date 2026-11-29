@@ -16,9 +16,7 @@
   "constraints": {
     "go": "1.27"
   },
-  "dependencyDashboard": {
-    "osvVulnerabilitySummary": "all"
-  },
+  "dependencyDashboardOSVVulnerabilitySummary": "all",
   "osvVulnerabilityAlerts": true,
   "postUpdateOptions": [
     "gomodTidy",
@@ -77,8 +75,7 @@
       "matchFileNames": [
         ".github/workflows/checks.yaml",
         ".github/workflows/ci.yaml",
-        ".github/workflows/codeql.yaml",
-        ".github/workflows/run-go-makefile-maker.yaml"
+        ".github/workflows/codeql.yaml"
       ],
       "enabled": false
     }
