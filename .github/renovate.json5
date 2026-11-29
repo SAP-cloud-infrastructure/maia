@@ -84,6 +84,18 @@
         "web/ui/UPSTREAM.md"
       ],
       "groupName": "Prometheus UI upstream"
+    },
+    {
+      "matchPackageNames": [
+        "nock"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "matchFileNames": [
+        "web/ui/module/codemirror-promql/package.json"
+      ],
+      "enabled": false
     }
   ],
   "customManagers": [

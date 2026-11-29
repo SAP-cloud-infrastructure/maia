@@ -88,6 +88,16 @@ renovate:
     - matchFileNames:
         - web/ui/UPSTREAM.md
       groupName: Prometheus UI upstream
+    # nock v15's @mswjs/interceptors rejects relative /api/v1 URLs used by
+    # codemirror-promql's hybrid.test.ts with isomorphic-fetch; keep nock on v14
+    # (matching upstream Prometheus v3.16.0) until upstream migrates.
+    - matchFileNames:
+        - web/ui/module/codemirror-promql/package.json
+      matchPackageNames:
+        - nock
+      matchUpdateTypes:
+        - major
+      enabled: false
 
 reuse:
   annotations:

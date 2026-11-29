@@ -26,9 +26,9 @@ cd "${SCRIPT_DIR}"
 # web/ui/package.json ("packageManager") so --frozen-lockfile below stays
 # deterministic. The GitHub Actions runner's Node bundles corepack. Alpine's
 # nodejs package does not, so the Docker build falls back to npm. Do not add
-# Alpine's pnpm package to the image: it tracks pnpm 11, which refuses to
-# switch to the pinned 10.x ("Cannot verify the identity of the
-# @pnpm/exe.linux-x64 native binary").
+# Alpine's pnpm package to the image: its packaged version can differ from the
+# pinned packageManager version in web/ui/package.json and fail self-switching
+# ("Cannot verify the identity of the @pnpm/exe.linux-x64 native binary").
 if ! command -v pnpm >/dev/null 2>&1; then
   if command -v corepack >/dev/null 2>&1; then
     echo ">> pnpm not found — bootstrapping via corepack"
