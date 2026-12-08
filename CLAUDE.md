@@ -263,7 +263,7 @@ project_domain_name = "Default"
 | Counter | `maia_keystone_cache_hits_total` | `cache` |
 | Counter | `maia_keystone_cache_misses_total` | `cache` |
 
-`maia_keystone_cache_*` `cache` label values: `token`, `project_tree`, `user_projects`, `user_id`, `project_scope`.
+`maia_keystone_cache_*` `cache` label values: `token`, `project_tree`, `user_projects`, `user_id`, `project_scope`. `project_scope` is only used when Keystone omits project names from a role assignment listing, so it normally stays at zero.
 
 ## Extended Basic Auth Format
 
