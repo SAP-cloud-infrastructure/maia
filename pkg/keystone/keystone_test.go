@@ -4,9 +4,12 @@
 package keystone
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +17,7 @@ import (
 
 	policy "github.com/databus23/goslo.policy"
 	"github.com/gophercloud/gophercloud/v2"
+	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/tokens"
 	"github.com/h2non/gock"
 	cache "github.com/patrickmn/go-cache"
 	"github.com/prometheus/client_golang/prometheus"
@@ -441,8 +445,8 @@ func TestAuthenticateRequest_guessScope(t *testing.T) {
 	ctx := t.Context()
 
 	gock.New(baseURL).Get("/v3/users").MatchParams(map[string]string{"domain_id": "d00001", "enabled": "true", "name": "testuser"}).HeaderPresent("X-Auth-Token").Reply(http.StatusOK).File("fixtures/testuser.json").AddHeader("Content-Type", "application/json")
-	gock.New(baseURL).Get("/v3/role_assignments").MatchParams(map[string]string{"effective": "true", "user.id": "u00001"}).HeaderPresent("X-Auth-Token").Reply(http.StatusOK).File("fixtures/testuser_roles.json").AddHeader("Content-Type", "application/json")
-	gock.New(baseURL).Get("/v3/projects/p00001").HeaderPresent("X-Auth-Token").Reply(http.StatusOK).File("fixtures/testproject.json").AddHeader("Content-Type", "application/json")
+	gock.New(baseURL).Get("/v3/role_assignments").MatchParams(map[string]string{"effective": "true", "include_names": "true", "role.id": "r00001", "user.id": "u00001"}).HeaderPresent("X-Auth-Token").Reply(http.StatusOK).File("fixtures/testuser_roles.json").AddHeader("Content-Type", "application/json")
+	gock.New(baseURL).Get("/v3/role_assignments").MatchParams(map[string]string{"effective": "true", "include_names": "true", "role.id": "r00002", "user.id": "u00001"}).HeaderPresent("X-Auth-Token").Reply(http.StatusOK).BodyString(`{"role_assignments":[]}`).AddHeader("Content-Type", "application/json")
 	gock.New(baseURL).Post("/v3/auth/tokens").JSON(userAuthScopeBody).Reply(http.StatusCreated).File("fixtures/user_token_create.json").AddHeader("X-Subject-Token", userToken).AddHeader("Content-Type", "application/json")
 	gock.New(baseURL).Get("/v3/auth/tokens").Reply(http.StatusOK).File("fixtures/user_token_validate.json").AddHeader("X-Subject-Token", userToken).AddHeader("Content-Type", "application/json")
 
@@ -450,8 +454,9 @@ func TestAuthenticateRequest_guessScope(t *testing.T) {
 	req.SetBasicAuth("testuser@testdomain", "testpw")
 	policyContext, err := ks.AuthenticateRequest(ctx, req, true)
 
-	assert.Nil(t, err, "AuthenticateRequest should not fail")
-	assert.EqualValues(t, []string{"monitoring_viewer"}, policyContext.Roles, "AuthenticateRequest should return the right roles in the context")
+	if assert.Nil(t, err, "AuthenticateRequest should not fail") {
+		assert.EqualValues(t, []string{"monitoring_viewer"}, policyContext.Roles, "AuthenticateRequest should return the right roles in the context")
+	}
 
 	assertDone(t)
 }
@@ -855,38 +860,87 @@ func TestAuthenticateWithContextualCache(t *testing.T) {
 	t.Log("✓ Cache isolation prevents authorization context leakage")
 }
 
-// fakeAssignmentsKeystone serves GET /v3/role_assignments the way Keystone does:
-// it applies role.id first, then with include_names fails the whole request with
-// 404 if any remaining assignment targets a domain object. Assignments are given
-// as "roleID:projectID". It also serves GET /v3/projects/<id>.
-func fakeAssignmentsKeystone(t *testing.T, assignments []string, domainObjects map[string]bool) *keystone {
+// fakeKeystone serves GET /v3/role_assignments and GET /v3/projects/<id> the way
+// Keystone does. Assignments are given as "roleID:projectID". It records the
+// role_assignments queries and counts the project GETs.
+type fakeKeystone struct {
+	assignments []string
+	// domainObjects are projects that are domain objects. With include_names,
+	// Keystone fails the whole listing with 404 if one of them is in it.
+	domainObjects map[string]bool
+	// ignoreRoleFilter makes the fake list all assignments despite role.id.
+	ignoreRoleFilter bool
+	// failRole makes the fake answer 500 when listing that role.
+	failRole string
+	// release, if set, holds role_assignments responses until releaseAll.
+	release    chan struct{}
+	releaseAll func()
+
+	started     chan struct{}
+	mu          sync.Mutex
+	queries     []url.Values
+	projectGets int
+}
+
+func (f *fakeKeystone) driver(t *testing.T) *keystone {
 	t.Helper()
+	f.started = make(chan struct{}, 64)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v3/role_assignments", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		f.mu.Lock()
+		f.queries = append(f.queries, q)
+		f.mu.Unlock()
+		f.started <- struct{}{}
+		if f.release != nil {
+			<-f.release
+		}
+		if f.failRole != "" && q.Get("role.id") == f.failRole {
+			http.Error(w, `{"error":{"code":500}}`, http.StatusInternalServerError)
+			return
+		}
+		includeNames := q.Get("include_names") == "true"
 		entries := []string{}
-		for _, a := range assignments {
+		for _, a := range f.assignments {
 			roleID, projectID, _ := strings.Cut(a, ":")
 			// Keystone applies the role.id filter before it resolves names.
-			if q.Get("role.id") != "" && q.Get("role.id") != roleID {
+			if !f.ignoreRoleFilter && q.Get("role.id") != "" && q.Get("role.id") != roleID {
 				continue
 			}
-			if q.Get("include_names") == "true" && domainObjects[projectID] {
+			if includeNames && f.domainObjects[projectID] {
 				http.Error(w, `{"error":{"code":404,"message":"Could not find domain: None."}}`, http.StatusNotFound)
 				return
 			}
-			entries = append(entries, fmt.Sprintf(`{"role":{"id":%q},"scope":{"project":{"id":%q}}}`, roleID, projectID))
+			project := fmt.Sprintf(`{"id":%q}`, projectID)
+			if includeNames {
+				project = fmt.Sprintf(`{"id":%q,"name":"name-%s","domain":{"id":"d00001","name":"testdomain"}}`, projectID, projectID)
+			}
+			entries = append(entries, fmt.Sprintf(`{"role":{"id":%q},"scope":{"project":%s}}`, roleID, project))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"role_assignments":[`+strings.Join(entries, ",")+`]}`)
 	})
 	mux.HandleFunc("GET /v3/projects/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.projectGets++
+		f.mu.Unlock()
 		id := r.PathValue("id")
 		w.Header().Set("Content-Type", "application/json")
+		if f.domainObjects[id] {
+			// Keystone shows a domain object as a project without a domain.
+			fmt.Fprintf(w, `{"project":{"id":%q,"name":"name-%s","domain_id":null,"is_domain":true,"enabled":true}}`, id, id)
+			return
+		}
 		fmt.Fprintf(w, `{"project":{"id":%q,"name":"name-%s","domain_id":"d00001","enabled":true}}`, id, id)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
+	if f.release != nil {
+		// Cleanups run last-in-first-out: unblock the handlers before srv.Close
+		// waits for them, so a failing test fails instead of hanging.
+		f.releaseAll = sync.OnceFunc(func() { close(f.release) })
+		t.Cleanup(f.releaseAll)
+	}
 	return &keystone{
 		providerClient: &gophercloud.ServiceClient{
 			ProviderClient: &gophercloud.ProviderClient{},
@@ -895,16 +949,67 @@ func fakeAssignmentsKeystone(t *testing.T, assignments []string, domainObjects m
 		monitoringRoles:   map[string]string{"r00001": "monitoring_admin", "r00002": "monitoring_viewer"},
 		domainNames:       map[string]string{"d00001": "testdomain"},
 		projectScopeCache: cache.New(24*time.Hour, time.Hour),
+		userProjectsCache: cache.New(time.Hour, time.Hour),
 	}
 }
 
-// TestFetchUserProjects_UnrelatedRoleOnDomainObject guards against listing role
-// assignments with include_names for all roles: Keystone then fails the whole
-// request if the user holds any role on a domain object, and Maia returned 500.
+// requests returns the role_assignments queries, one
+// "user.id=... role.id=... effective=... include_names=..." string each,
+// sorted, since the roles are listed in parallel.
+func (f *fakeKeystone) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := make([]string, len(f.queries))
+	for i, q := range f.queries {
+		s[i] = fmt.Sprintf("user.id=%s role.id=%s effective=%s include_names=%s",
+			q.Get("user.id"), q.Get("role.id"), q.Get("effective"), q.Get("include_names"))
+	}
+	slices.Sort(s)
+	return s
+}
+
+func projectIDs(scopes []tokens.Scope) []string {
+	ids := make([]string, len(scopes))
+	for i, s := range scopes {
+		ids[i] = s.ProjectID
+	}
+	return ids
+}
+
+// TestFetchUserProjects_ListsEachMonitoringRoleWithNames pins the Keystone
+// queries: one per monitoring role, with include_names, and no project GETs.
+// Listing all role assignments of a user took 26s for a user with 21k
+// assignments, beyond the 30s read timeout of the dashboard proxy once the
+// project GETs were added.
+func TestFetchUserProjects_ListsEachMonitoringRoleWithNames(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001", "r00000:p00009", "r00002:p00002"}}
+	d := f.driver(t)
+
+	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
+
+	if assert.NoError(t, err) {
+		assert.Equal(t, []tokens.Scope{
+			{ProjectID: "p00001", ProjectName: "name-p00001", DomainID: "d00001", DomainName: "testdomain"},
+			{ProjectID: "p00002", ProjectName: "name-p00002", DomainID: "d00001", DomainName: "testdomain"},
+		}, scopes)
+	}
+	assert.Equal(t, []string{
+		"user.id=u00001 role.id=r00001 effective=true include_names=true",
+		"user.id=u00001 role.id=r00002 effective=true include_names=true",
+	}, f.requests())
+	assert.Equal(t, 0, f.projectGets, "names come from include_names")
+}
+
+// TestFetchUserProjects_UnrelatedRoleOnDomainObject covers a user holding a
+// non-monitoring role on a domain object. Listing all roles with include_names
+// made Keystone fail the whole request with 404 (#289). With the role.id
+// filter, the names come from Keystone without a retry or project GETs.
 func TestFetchUserProjects_UnrelatedRoleOnDomainObject(t *testing.T) {
-	d := fakeAssignmentsKeystone(t,
-		[]string{"r00001:p00001", "radmin:dom0001", "r00002:p00002"},
-		map[string]bool{"dom0001": true})
+	f := &fakeKeystone{
+		assignments:   []string{"r00001:p00001", "radmin:dom0001", "r00002:p00002"},
+		domainObjects: map[string]bool{"dom0001": true},
+	}
+	d := f.driver(t)
 
 	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
 
@@ -913,19 +1018,186 @@ func TestFetchUserProjects_UnrelatedRoleOnDomainObject(t *testing.T) {
 		assert.Equal(t, "name-p00001", scopes[0].ProjectName)
 		assert.Equal(t, "p00002", scopes[1].ProjectID)
 	}
+	assert.Equal(t, []string{
+		"user.id=u00001 role.id=r00001 effective=true include_names=true",
+		"user.id=u00001 role.id=r00002 effective=true include_names=true",
+	}, f.requests())
+	assert.Equal(t, 0, f.projectGets)
 }
 
-// TestFetchUserProjects_KeepsKeystoneOrder pins the result order to the order
-// Keystone lists the assignments in. guessScope logs unscoped basic-auth users
-// into the first project, so reordering would silently change their project.
-func TestFetchUserProjects_KeepsKeystoneOrder(t *testing.T) {
-	d := fakeAssignmentsKeystone(t,
-		[]string{"r00002:p00003", "r00001:p00001", "r00002:p00002"}, nil)
+// TestFetchUserProjects_MonitoringRoleOnDomainObject covers a monitoring role on
+// a domain object, where include_names fails even with the role.id filter: that
+// role is listed again without names, and the other role keeps its names.
+func TestFetchUserProjects_MonitoringRoleOnDomainObject(t *testing.T) {
+	f := &fakeKeystone{
+		assignments:   []string{"r00001:dom0001", "r00001:p00001", "r00002:p00002"},
+		domainObjects: map[string]bool{"dom0001": true},
+	}
+	d := f.driver(t)
 
 	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
 
-	if assert.NoError(t, err) && assert.Len(t, scopes, 3) {
-		assert.Equal(t, []string{"p00003", "p00001", "p00002"},
-			[]string{scopes[0].ProjectID, scopes[1].ProjectID, scopes[2].ProjectID})
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{"dom0001", "p00001", "p00002"}, projectIDs(scopes))
+		assert.Equal(t, tokens.Scope{ProjectID: "dom0001", ProjectName: "name-dom0001"}, scopes[0])
 	}
+	assert.Equal(t, []string{
+		"user.id=u00001 role.id=r00001 effective=true include_names=",
+		"user.id=u00001 role.id=r00001 effective=true include_names=true",
+		"user.id=u00001 role.id=r00002 effective=true include_names=true",
+	}, f.requests())
+	assert.Equal(t, 2, f.projectGets, "only the role listed without names needs project GETs")
+}
+
+// TestFetchUserProjects_OrderedByRoleThenKeystone pins the result order: roles
+// in ID order, and Keystone's order within a role. guessScope picks the first
+// project when a user logs in to the UI with basic auth and no project.
+func TestFetchUserProjects_OrderedByRoleThenKeystone(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00002:p00003", "r00001:p00001", "r00002:p00002"}}
+	d := f.driver(t)
+
+	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
+
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{"p00001", "p00003", "p00002"}, projectIDs(scopes))
+	}
+}
+
+// TestFetchUserProjects_KeystoneIgnoresRoleFilter keeps the result correct if
+// Keystone ignores role.id: each listing keeps only the assignments of its own
+// role, so unrelated roles are dropped and no assignment is counted twice.
+func TestFetchUserProjects_KeystoneIgnoresRoleFilter(t *testing.T) {
+	f := &fakeKeystone{
+		assignments:      []string{"r00001:p00001", "r00000:p00009", "r00002:p00002"},
+		ignoreRoleFilter: true,
+	}
+	d := f.driver(t)
+
+	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
+
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{"p00001", "p00002"}, projectIDs(scopes))
+	}
+}
+
+// TestFetchUserProjects_KeystoneError returns the error of a failed listing and
+// retries without names only on 404.
+func TestFetchUserProjects_KeystoneError(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001", "r00002:p00002"}, failRole: "r00002"}
+	d := f.driver(t)
+
+	scopes, err := d.fetchUserProjects(t.Context(), "u00001")
+
+	assert.Error(t, err)
+	assert.Nil(t, scopes)
+	assert.NotContains(t, f.requests(), "user.id=u00001 role.id=r00002 effective=true include_names=")
+}
+
+// waitForRequests waits until the fake has received n role_assignments requests.
+func waitForRequests(t *testing.T, f *fakeKeystone, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case <-f.started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Keystone did not receive %d role_assignments requests", n)
+		}
+	}
+}
+
+// TestUserProjects_FinishesAfterCallerGivesUp guards the dashboard proxy case:
+// the proxy drops the request after 30s, and the lookup must still finish and
+// fill the cache, otherwise every retry starts from scratch and times out too.
+func TestUserProjects_FinishesAfterCallerGivesUp(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001"}, release: make(chan struct{})}
+	d := f.driver(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	type result struct {
+		scopes []tokens.Scope
+		err    error
+	}
+	done := make(chan result, 1)
+
+	go func() {
+		scopes, err := d.UserProjects(ctx, "u00001")
+		done <- result{scopes, err}
+	}()
+	waitForRequests(t, f, 2)
+	cancel()
+	f.releaseAll()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("UserProjects did not return")
+	}
+
+	if assert.NoError(t, res.err) {
+		assert.Equal(t, []string{"p00001"}, projectIDs(res.scopes))
+	}
+	scopes, err := d.UserProjects(t.Context(), "u00001")
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{"p00001"}, projectIDs(scopes))
+	}
+	assert.Len(t, f.requests(), 2, "the second call is answered from the cache")
+}
+
+// TestUserProjects_ConcurrentCallsShareOneLookup checks that concurrent requests
+// for the same user, such as a proxy retry, do not start more Keystone lookups.
+func TestUserProjects_ConcurrentCallsShareOneLookup(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001", "r00002:p00002"}, release: make(chan struct{})}
+	d := f.driver(t)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 5)
+	for i := range errs {
+		wg.Go(func() {
+			_, errs[i] = d.UserProjects(t.Context(), "u00001")
+		})
+	}
+	waitForRequests(t, f, 2)
+	f.releaseAll()
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+	select {
+	case <-allDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("UserProjects did not return")
+	}
+
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Len(t, f.requests(), 2, "one lookup with one listing per monitoring role")
+}
+
+// TestUserProjects_ErrorIsNotCached makes sure a failed lookup is retried by
+// the next request instead of being served from the cache.
+func TestUserProjects_ErrorIsNotCached(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001"}, failRole: "r00001"}
+	d := f.driver(t)
+
+	_, err := d.UserProjects(t.Context(), "u00001")
+	assert.Error(t, err)
+	first := len(f.requests())
+	_, err = d.UserProjects(t.Context(), "u00001")
+	assert.Error(t, err)
+
+	assert.Greater(t, len(f.requests()), first, "the second call asks Keystone again")
+}
+
+// TestUserProjects_EmptyUserID fails instead of asking Keystone, which would
+// list the monitoring assignments of all users when user.id is missing.
+func TestUserProjects_EmptyUserID(t *testing.T) {
+	f := &fakeKeystone{assignments: []string{"r00001:p00001"}}
+	d := f.driver(t)
+
+	scopes, err := d.UserProjects(t.Context(), "")
+
+	assert.Error(t, err)
+	assert.Nil(t, scopes)
+	assert.Empty(t, f.requests())
 }

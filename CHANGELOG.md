@@ -28,12 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web UI now resolves its API calls relative to the path it is served from, so Maia's UI works both at its own address and when served behind a reverse proxy under a sub-path (no change when served at its own root)
 - `/{domain}/graph` is now a login-only stub: authenticates via all supported methods (cookie, Basic Auth, application credentials) then redirects to `/ui/query`
 - Root path `/` always redirects to `/ui/query`
+- Logging in to the UI with basic auth and no project (`user@domain`) may start in a different one of the user's monitoring projects than before, since projects are now listed per monitoring role
 
 ### Removed
 
 - Removed: Legacy jQuery/Bootstrap 3 expression browser UI (`web/templates/`, `web/static/`)
 - Removed: go-bindata dependency; assets now embedded via Go `embed.FS`
 - Removed: `maia.new_ui_enabled` feature flag — the new React UI is now always on
+
+### Fixed
+
+- Fix the UI failing with "Could not load your projects (HTTP 504)" behind a dashboard proxy for users with many Keystone role assignments: the project lookup is now much faster, and its result is cached even when the client gives up
 
 ### Security
 

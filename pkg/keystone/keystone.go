@@ -5,13 +5,16 @@ package keystone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"net/http"
 	"net/url"
 	"sync"
 
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +28,8 @@ import (
 	"github.com/gophercloud/gophercloud/v2/pagination"
 	cache "github.com/patrickmn/go-cache"
 	"github.com/spf13/viper"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/sapcc/go-bits/logg"
 )
@@ -53,8 +58,10 @@ type keystone struct {
 	serviceConnMutex, serviceTokenMutex *sync.Mutex
 	// these caches are thread-safe, no need to lock because worst-case is duplicate processing efforts
 	tokenCache, projectTreeCache, userProjectsCache, userIDCache, projectScopeCache *cache.Cache
-	providerClient                                                                  *gophercloud.ServiceClient
-	serviceURL                                                                      string
+	// shares one UserProjects lookup between concurrent requests for the same user
+	userProjectsFlight singleflight.Group
+	providerClient     *gophercloud.ServiceClient
+	serviceURL         string
 	// role-id --> role-name
 	monitoringRoles map[string]string
 	// domain-id --> domain-name
@@ -769,60 +776,153 @@ func (d *keystone) fetchChildProjects(ctx context.Context, projectID string) ([]
 	return projectIDs, nil
 }
 
+// userProjectsFetchTimeout bounds a UserProjects lookup. The lookup does not
+// stop when the request that started it is cancelled, so it needs a deadline
+// of its own.
+const userProjectsFetchTimeout = 2 * time.Minute
+
 func (d *keystone) UserProjects(ctx context.Context, userID string) ([]tokens.Scope, error) {
+	if userID == "" {
+		// Without a user.id filter Keystone would list the assignments of all users.
+		return nil, errors.New("cannot list monitoring projects without a user ID")
+	}
 	if up, ok := d.userProjectsCache.Get(userID); ok {
 		keystoneCacheHits.WithLabelValues("user_projects").Inc()
 		return up.([]tokens.Scope), nil
 	}
 	keystoneCacheMisses.WithLabelValues("user_projects").Inc()
 
-	up, err := d.fetchUserProjects(ctx, userID)
+	// For users with many role assignments the lookup can take longer than the
+	// client waits, e.g. a dashboard proxy with a 30s read timeout. Ignore the
+	// caller's cancellation so the result still lands in the cache, and let
+	// concurrent and retried requests for the same user wait for that one
+	// lookup instead of starting their own. Waiting callers return when the
+	// lookup does, even if their own client has gone away.
+	up, err, _ := d.userProjectsFlight.Do(userID, func() (any, error) {
+		// A lookup that finished after this caller missed the cache has already
+		// filled it.
+		if up, ok := d.userProjectsCache.Get(userID); ok {
+			return up, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), userProjectsFetchTimeout)
+		defer cancel()
+		up, err := d.fetchUserProjects(fetchCtx, userID)
+		if err != nil {
+			logg.Error("Unable to obtain monitoring project list of user %s: %v", userID, err)
+			return nil, err
+		}
+		d.userProjectsCache.Set(userID, up, cache.DefaultExpiration)
+		return up, nil
+	})
 	if err != nil {
-		logg.Error("Unable to obtain monitoring project list of user %s: %v", userID, err)
+		return nil, err
+	}
+	return up.([]tokens.Scope), nil
+}
+
+// fetchUserProjects lists the projects (i.e. scopes) on which the user holds a
+// monitoring role, using Keystone (no cache lookup). It lists the assignments
+// of each monitoring role separately and in parallel: filtering by role.id
+// keeps Keystone from sending every role assignment of the user, which is slow
+// for users with many assignments. The result lists the roles in ID order and,
+// within a role, keeps Keystone's order.
+func (d *keystone) fetchUserProjects(ctx context.Context, userID string) ([]tokens.Scope, error) {
+	roleIDs := slices.Sorted(maps.Keys(d.monitoringRoles))
+	scopesByRole := make([][]tokens.Scope, len(roleIDs))
+	eg, ctx := errgroup.WithContext(ctx)
+	for i, roleID := range roleIDs {
+		eg.Go(func() error {
+			// include_names saves a GET /v3/projects/<id> per project.
+			scopes, err := d.listUserProjectsWithRole(ctx, userID, roleID, true)
+			if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+				// With include_names, Keystone fails the whole listing with 404
+				// if one of the assignments targets a domain object. Without
+				// include_names it lists that assignment, and projectScope looks
+				// up the names instead.
+				logg.Info("Listing role %s assignments of user %s with names failed, retrying without names: %v", roleID, userID, err)
+				scopes, err = d.listUserProjectsWithRole(ctx, userID, roleID, false)
+			}
+			scopesByRole[i] = scopes
+			return err
+		})
+	}
+	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
 
-	// cache contains the results at this point
-	d.userProjectsCache.Set(userID, up, cache.DefaultExpiration)
-	return up, nil
+	scopes := []tokens.Scope{}
+	for _, s := range scopesByRole {
+		scopes = append(scopes, s...)
+	}
+	return scopes, nil
 }
 
-// fetchUserProjects lists all projects (i.e. scopes) the user may access using Keystone (no cache lookup)
-func (d *keystone) fetchUserProjects(ctx context.Context, userID string) ([]tokens.Scope, error) {
+// listUserProjectsWithRole lists the projects on which the user holds the
+// given role, directly or effectively.
+func (d *keystone) listUserProjectsWithRole(ctx context.Context, userID, roleID string, includeNames bool) ([]tokens.Scope, error) {
+	trueVal := true
+	opts := roles.ListAssignmentsOpts{UserID: userID, RoleID: roleID, Effective: &trueVal}
+	if includeNames {
+		// Leave the parameter out otherwise: Keystone reads include_names=false as true.
+		opts.IncludeNames = &trueVal
+	}
+
 	scopes := []tokens.Scope{}
-	effectiveVal := true
-	// iterate of all pages returned by the list-role-assignments API call
-	err := roles.ListAssignments(d.providerClient, roles.ListAssignmentsOpts{UserID: userID, Effective: &effectiveVal}).EachPage(ctx, func(ctx context.Context, page pagination.Page) (bool, error) {
-		logg.Debug("loading role assignment page")
-		slice, err := roles.ExtractRoleAssignments(page)
+	err := roles.ListAssignments(d.providerClient, opts).EachPage(ctx, func(ctx context.Context, page pagination.Page) (bool, error) {
+		assignments, err := roles.ExtractRoleAssignments(page)
 		if err != nil {
 			return false, err
 		}
-		for _, ra := range slice {
-			if _, ok := d.monitoringRoles[ra.Role.ID]; ok && ra.Scope.Project.ID != "" {
-				scope, ok := d.projectScopeCache.Get(ra.Scope.Project.ID)
-				if !ok {
-					keystoneCacheMisses.WithLabelValues("project_scope").Inc()
-					project, err := projects.Get(ctx, d.providerClient, ra.Scope.Project.ID).Extract()
-					if err != nil {
-						return false, err
-					}
-					domainName := d.domainNames[project.DomainID] // this will panic if domains have been added meanwhile --> USE AS A TRIGGER TO RELOAD?
-					scope = tokens.Scope{ProjectID: ra.Scope.Project.ID, ProjectName: project.Name, DomainID: project.DomainID, DomainName: domainName}
-					d.projectScopeCache.Set(ra.Scope.Project.ID, scope, cache.DefaultExpiration)
-				} else {
-					keystoneCacheHits.WithLabelValues("project_scope").Inc()
-				}
-				scopes = append(scopes, scope.(tokens.Scope))
+		for _, ra := range assignments {
+			// Check the role again in case Keystone ignored the role.id filter.
+			// Domain-scoped assignments have no project and are skipped.
+			if ra.Role.ID != roleID || ra.Scope.Project.ID == "" {
+				continue
 			}
+			scope, err := d.projectScope(ctx, ra.Scope.Project)
+			if err != nil {
+				return false, err
+			}
+			scopes = append(scopes, scope)
 		}
 		return true, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
 	return scopes, nil
+}
+
+// projectScope returns the scope of the project of a role assignment. It takes
+// the names from the assignment when Keystone included them, and otherwise
+// from GET /v3/projects/<id>.
+func (d *keystone) projectScope(ctx context.Context, project roles.Project) (tokens.Scope, error) {
+	if project.Name != "" && project.Domain.ID != "" {
+		return tokens.Scope{
+			ProjectID:   project.ID,
+			ProjectName: project.Name,
+			DomainID:    project.Domain.ID,
+			DomainName:  project.Domain.Name,
+		}, nil
+	}
+
+	if scope, ok := d.projectScopeCache.Get(project.ID); ok {
+		keystoneCacheHits.WithLabelValues("project_scope").Inc()
+		return scope.(tokens.Scope), nil
+	}
+	keystoneCacheMisses.WithLabelValues("project_scope").Inc()
+	p, err := projects.Get(ctx, d.providerClient, project.ID).Extract()
+	if err != nil {
+		return tokens.Scope{}, err
+	}
+	scope := tokens.Scope{
+		ProjectID:   project.ID,
+		ProjectName: p.Name,
+		DomainID:    p.DomainID,
+		DomainName:  d.domainNames[p.DomainID],
+	}
+	d.projectScopeCache.Set(project.ID, scope, cache.DefaultExpiration)
+	return scope, nil
 }
 
 func (d *keystone) UserID(ctx context.Context, username, userDomain string) (string, error) {
