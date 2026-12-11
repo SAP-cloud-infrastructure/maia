@@ -10,7 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
+	"strings"
+	"text/template"
 
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -137,7 +141,8 @@ func setupRouter(keystoneDriver, globalKeystoneDriver keystone.Driver, storageDr
 
 	// /{domain} — login entry point. Authenticates via any supported method
 	// (X-Auth-Token cookie, Basic Auth, application credentials, x-auth-token
-	// query param), sets the auth cookie, then redirects to /ui/query.
+	// query param), sets the auth cookie, then redirects to the returnTo page
+	// (a /ui/ path) or /ui/query.
 	// This is the Elektra deep-link entry point:
 	//   https://maia.example.com/monsoon3?x-auth-token=<token>
 	// Both /{domain} and /{domain}/graph route here for backwards compatibility.
@@ -168,7 +173,37 @@ func setupRouter(keystoneDriver, globalKeystoneDriver keystone.Driver, storageDr
 // credentials) and sets the auth cookie. This handler then redirects to the
 // new React UI, completing the login flow.
 func loginAndRedirect(w http.ResponseWriter, req *http.Request) {
-	http.Redirect(w, req, "/ui/query", http.StatusFound)
+	http.Redirect(w, req, loginRedirectTarget(req), http.StatusFound)
+}
+
+// loginRedirectTarget returns where to send the user after a successful login:
+// the page given in the returnTo query parameter if it is a UI page on this
+// server, otherwise /ui/query.
+func loginRedirectTarget(req *http.Request) string {
+	if target := req.URL.Query().Get("returnTo"); isUIPath(target) {
+		return target
+	}
+	return "/ui/query"
+}
+
+// domainLoginURL returns the login URL for the given user domain that returns
+// to returnTo afterwards.
+func domainLoginURL(domain, returnTo string) string {
+	return "/" + url.PathEscape(domain) + "?" + url.Values{"returnTo": {returnTo}}.Encode()
+}
+
+// isUIPath reports whether target is a local path below /ui/. Anything else
+// (absolute URLs, protocol-relative URLs, backslashes) is rejected so that
+// returnTo cannot be used as an open redirect.
+func isUIPath(target string) bool {
+	if !strings.HasPrefix(target, "/ui/") || strings.Contains(target, "\\") {
+		return false
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return false
+	}
+	return strings.HasPrefix(path.Clean(u.Path)+"/", "/ui/")
 }
 
 // Federate handles GET /federate.
@@ -221,6 +256,8 @@ func serveReactApp(w http.ResponseWriter, req *http.Request) {
 	html = bytes.ReplaceAll(html, []byte("READY_PLACEHOLDER"), []byte("true"))
 	html = bytes.ReplaceAll(html, []byte("CONSOLES_LINK_PLACEHOLDER"), []byte(""))
 	html = bytes.ReplaceAll(html, []byte("LOOKBACKDELTA_PLACEHOLDER"), []byte(""))
+	html = bytes.ReplaceAll(html, []byte("DEFAULT_USER_DOMAIN_PLACEHOLDER"),
+		[]byte(template.JSEscapeString(viper.GetString("keystone.default_user_domain_name"))))
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

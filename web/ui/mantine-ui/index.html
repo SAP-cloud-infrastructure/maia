@@ -12,12 +12,15 @@
       - AGENT_MODE_PLACEHOLDER: always "false" in Maia
       - READY_PLACEHOLDER: "true" once Maia is up
       - LOOKBACKDELTA_PLACEHOLDER: lookback delta duration
+      - DEFAULT_USER_DOMAIN_PLACEHOLDER: MAIA: keystone.default_user_domain_name, used for the login redirect
     -->
     <script>
       const GLOBAL_CONSOLES_LINK='CONSOLES_LINK_PLACEHOLDER';
       const GLOBAL_AGENT_MODE='AGENT_MODE_PLACEHOLDER';
       const GLOBAL_READY='READY_PLACEHOLDER';
       const GLOBAL_LOOKBACKDELTA='LOOKBACKDELTA_PLACEHOLDER';
+      // MAIA: replaced by the Go handler; keep across upstream syncs (login redirect domain)
+      const GLOBAL_DEFAULT_USER_DOMAIN='DEFAULT_USER_DOMAIN_PLACEHOLDER';
     </script>
 
     <!-- MAIA: TITLE_PLACEHOLDER replaced at serve time by Go handler -->

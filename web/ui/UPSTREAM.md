@@ -41,7 +41,7 @@ the authoritative list):
 
 | Area | Files (approx.) | Intent |
 |------|-----------------|--------|
-| Auth / identity | `src/context/MaiaProjectContext.tsx`, `src/lib/maiaFetch.ts` | whoami/projects fetch, 401→`/{domain}/graph` redirect, `credentials: same-origin`, JS-readable domain cookie |
+| Auth / identity | `src/context/MaiaProjectContext.tsx`, `src/lib/maiaFetch.ts`, `src/lib/loginRedirect.ts`, `index.html` (`GLOBAL_DEFAULT_USER_DOMAIN`) | whoami/projects fetch, 401→`/{domain}?returnTo=` redirect, `credentials: same-origin`, JS-readable domain cookie |
 | Scope injection | `src/api/api.ts` (`useAPIQuery`) | inject `project_id` from the current project into every API call |
 | Base path | `src/state/settingsSlice.ts` (`getPathPrefix`), `src/App.tsx` | app served under `/ui/`; absolute `/api/v1` calls |
 | Removed surfaces | `src/App.tsx`, routing | Alerts / Rules / Explain(parse_query) / notifications SSE removed or redirected to `/query` |

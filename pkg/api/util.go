@@ -356,7 +356,10 @@ func authorizeRules(keystoneDriver keystone.Driver, w http.ResponseWriter, req *
 
 		http.Error(w, err.Error(), httpCode)
 		return false
-	} else if domainSet && req.Header.Get("X-User-Domain-Name") != domain {
+	} else if _, _, basicAuth := req.BasicAuth(); domainSet && (cookieSet || basicAuth) && req.Header.Get("X-User-Domain-Name") != domain {
+		// the URL domain only matters for the token cookie (user switch) and for
+		// Basic auth, where it decides the domain of a plain username; a token from
+		// the URL or header already identifies the user and continues to step 3
 		// authentication was successful, but do the credentials match the given domain or do they perhaps belong to another user? we could not know in advance
 		// either the basic authentication credentials or the cookie do not match the domain in the URL
 		if cookieSet {
@@ -365,9 +368,14 @@ func authorizeRules(keystoneDriver keystone.Driver, w http.ResponseWriter, req *
 			requestReauthentication(w)
 			http.Error(w, "User switch: please login again", http.StatusUnauthorized)
 		} else {
-			// redirect to new UI — domain mismatch is irrelevant now that
-			// the expression browser is gone; credentials are still valid
-			http.Redirect(w, req, "/ui/query", http.StatusFound)
+			// the credentials are valid but belong to another domain (e.g. "user@otherdomain"
+			// entered at the default domain's login): continue the login at the user's own
+			// domain, where the auth cookies get set before returning to the original page
+			target := loginRedirectTarget(req)
+			if userDomain := req.Header.Get(userDomainHeader); userDomain != "" {
+				target = domainLoginURL(userDomain, target)
+			}
+			http.Redirect(w, req, target, http.StatusFound) //nolint:gosec // G710: target is a /ui/ path or "/"+PathEscape(user domain from the validated token), never another host
 		}
 		return false
 	}
@@ -446,7 +454,7 @@ func setAuthCookies(req *http.Request, w http.ResponseWriter) {
 	// works with plain username and password.
 	// HttpOnly is intentionally false: this carries only a domain name (no
 	// secret), and the React UI reads it via document.cookie to build the
-	// correct /{domain}/graph login redirect on a 401. The token cookie above
+	// correct /{domain} login redirect on a 401. The token cookie above
 	// stays HttpOnly. Secure + SameSite=Lax remain set.
 	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: domain name is not a secret and must be JS-readable for the login redirect; Secure+SameSite still set
 		Name:     userDomainCookieName,
