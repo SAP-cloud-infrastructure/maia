@@ -13,7 +13,13 @@ import {
   PromQLExtension,
   newCompleteStrategy,
 } from "@prometheus-io/codemirror-promql";
-import { FC, Suspense, useEffect, useRef, useState } from "react";
+import {
+  FC,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import CodeMirror, {
   EditorState,
   EditorView,
@@ -71,7 +77,6 @@ import { HistoryCompleteStrategy } from "./HistoryCompleteStrategy";
 
 const promqlExtension = new PromQLExtension();
 
-
 interface ExpressionInputProps {
   initialExpr: string;
   metricNames: string[];
@@ -122,7 +127,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
               cache: { initialMetricList: metricNames },
             },
           }),
-          enableQueryHistory ? queryHistory : []
+          enableQueryHistory ? queryHistory : [],
         ),
       });
   }, [
@@ -204,7 +209,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
           placeholder("Enter expression (press Shift+Enter for newlines)"),
           enableSyntaxHighlighting
             ? syntaxHighlighting(
-                theme === "light" ? promqlHighlighter : darkPromqlHighlighter
+                theme === "light" ? promqlHighlighter : darkPromqlHighlighter,
               )
             : [],
           promqlExtension.asExtension(),
@@ -231,7 +236,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                 key: "Shift-Enter",
                 run: insertNewlineAndIndent,
               },
-            ])
+            ]),
           ),
         ]}
         multiline
@@ -274,7 +279,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                         to: view.state.selection.ranges[0].to,
                         insert: text,
                       },
-                    })
+                    }),
                   );
                 }
               }}
