@@ -717,6 +717,112 @@ func TestGraph(t *testing.T) {
 	}.Check(t, router)
 }
 
+func TestGraph_returnTo(t *testing.T) {
+	testCases := []struct {
+		name     string
+		returnTo string
+		expected string
+	}{
+		{"UI page with query", "/ui/query?g0.expr=up&g0.tab=graph", "/ui/query?g0.expr=up&g0.tab=graph"},
+		{"no returnTo", "", "/ui/query"},
+		{"absolute URL", "https://evil.example.com/ui/query", "/ui/query"},
+		{"protocol-relative URL", "//evil.example.com/ui/query", "/ui/query"},
+		{"path outside the UI", "/api/v1/query", "/ui/query"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			router, keystoneMock, _ := setupTest(t, ctrl)
+			httpReqMatcher := test.HTTPRequestMatcher{InjectHeader: projectHeader}
+			keystoneMock.EXPECT().AuthenticateRequest(test.MatchContext(), httpReqMatcher, true).Return(projectContext, nil)
+
+			req := httptest.NewRequest(http.MethodGet, "/testdomain", http.NoBody)
+			if tc.returnTo != "" {
+				query := req.URL.Query()
+				query.Set("returnTo", tc.returnTo)
+				req.URL.RawQuery = query.Encode()
+			}
+			req.Header.Set("Authorization", base64.StdEncoding.EncodeToString([]byte("Basic user_id|12345:password")))
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+
+			assert.Equal(t, http.StatusFound, recorder.Code)
+			assert.Equal(t, tc.expected, recorder.Header().Get("Location"))
+		})
+	}
+}
+
+func TestGraph_otherUserDomain(t *testing.T) {
+	// valid credentials from another domain (user@testdomain entered at /otherdomain)
+	// continue the login at the user's own domain and keep returnTo
+	ctrl := gomock.NewController(t)
+	router, keystoneMock, _ := setupTest(t, ctrl)
+	httpReqMatcher := test.HTTPRequestMatcher{InjectHeader: projectHeader}
+	keystoneMock.EXPECT().AuthenticateRequest(test.MatchContext(), httpReqMatcher, true).Return(projectContext, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/otherdomain?returnTo=%2Fui%2Fquery%3Fg0.expr%3Dup", http.NoBody)
+	req.SetBasicAuth("testuser@testdomain", "password")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusFound, recorder.Code)
+	assert.Equal(t, "/testdomain?returnTo=%2Fui%2Fquery%3Fg0.expr%3Dup", recorder.Header().Get("Location"))
+	// no cookies before the login has passed the policy check at the user's own domain
+	assert.Empty(t, recorder.Result().Cookies())
+}
+
+func TestGraph_tokenFromOtherDomain(t *testing.T) {
+	// a token (deep link) identifies the user, so the URL domain does not matter:
+	// log in, set the cookies and go to returnTo
+	ctrl := gomock.NewController(t)
+	router, keystoneMock, _ := setupTest(t, ctrl)
+	httpReqMatcher := test.HTTPRequestMatcher{InjectHeader: projectHeader}
+	keystoneMock.EXPECT().AuthenticateRequest(test.MatchContext(), httpReqMatcher, true).Return(projectContext, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/otherdomain?returnTo=%2Fui%2Fquery%3Fg0.expr%3Dup", http.NoBody)
+	req.Header.Set("X-Auth-Token", "sometoken")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusFound, recorder.Code)
+	assert.Equal(t, "/ui/query?g0.expr=up", recorder.Header().Get("Location"))
+	names := []string{}
+	for _, c := range recorder.Result().Cookies() {
+		names = append(names, c.Name)
+	}
+	assert.ElementsMatch(t, []string{authTokenCookieName, userDomainCookieName}, names)
+}
+
+func TestDomainLoginURL(t *testing.T) {
+	assert.Equal(t, "/monsoon3?returnTo=%2Fui%2Fquery", domainLoginURL("monsoon3", "/ui/query"))
+	// slashes and backslashes in a domain name stay inside the path segment
+	assert.Equal(t, "/evil.example.com%2F?returnTo=%2Fui%2Fquery", domainLoginURL("evil.example.com/", "/ui/query"))
+	assert.Equal(t, "/%2F%2Fevil.example.com?returnTo=%2Fui%2Fquery", domainLoginURL("//evil.example.com", "/ui/query"))
+	assert.Equal(t, "/%5Cevil.example.com?returnTo=%2Fui%2Fquery", domainLoginURL("\\evil.example.com", "/ui/query"))
+}
+
+func TestIsUIPath(t *testing.T) {
+	testCases := map[string]bool{
+		"/ui/query":                   true,
+		"/ui/query?g0.expr=up":        true,
+		"/ui/alerts":                  true,
+		"":                            false,
+		"/ui":                         false,
+		"/ui/../api/v1/query":         false,
+		"/ui/\\evil.example.com":      false,
+		"//evil.example.com/ui/query": false,
+		"https://evil.example.com/ui": false,
+		"ui/query":                    false,
+		"/ui/..%2F..%2Fapi":           false, // decodes to a path outside /ui/
+		"/ui/query\r\nSet-Cookie: x":  false,
+		"/ui/query\tx":                false,
+	}
+	for target, expected := range testCases {
+		assert.Equal(t, expected, isUIPath(target), "isUIPath(%q)", target)
+	}
+}
+
 func TestRoot_redirect(t *testing.T) {
 	ctrl := gomock.NewController(t)
 

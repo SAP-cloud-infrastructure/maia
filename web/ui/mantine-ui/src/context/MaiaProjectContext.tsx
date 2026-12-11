@@ -10,6 +10,7 @@ import {
 } from "react";
 import { Alert, Button, Center, Loader, Stack } from "@mantine/core";
 import { maiaFetch } from "../lib/maiaFetch";
+import { loginRedirectURL } from "../lib/loginRedirect";
 // MAIA: resolve the API base and served root from the served path
 // (supports reverse-proxy sub-paths)
 import { apiBase, servedRoot } from "../api/apiBase";
@@ -17,6 +18,9 @@ import { useSettings } from "../state/settingsSlice";
 import { MaiaProject, MaiaProjectContext, MaiaUser } from "./useMaiaProject";
 
 const LOCAL_STORAGE_KEY = "maia_project_id";
+
+// MAIA: replaced at serve time with keystone.default_user_domain_name.
+declare const GLOBAL_DEFAULT_USER_DOMAIN: string;
 
 // Read a non-HttpOnly cookie value by name (HttpOnly cookies are JS-invisible).
 // Splits on the first "=" only (cookie values may legitimately contain "=") and
@@ -72,11 +76,14 @@ export const MaiaProjectProvider: FC<PropsWithChildren> = ({ children }) => {
           // No valid session — redirect to the classic UI for login.
           // The classic UI shows a Basic Auth prompt and sets the auth cookie.
           // X-User-Domain-Name is set by the server as a JS-readable (non-HttpOnly)
-          // cookie after login so this redirect can target the user's real domain;
-          // falls back to "Default" when absent OR empty (|| not ??) — an empty
-          // domain would produce a protocol-relative "//graph" redirect.
-          const domain = getCookie("X-User-Domain-Name") || "Default";
-          window.location.href = `/${encodeURIComponent(domain)}`;
+          // cookie after login so this redirect can target the user's real domain.
+          // Without it, the server's default user domain is used. The current
+          // page is passed along so the server returns here after login.
+          window.location.href = loginRedirectURL(
+            getCookie("X-User-Domain-Name"),
+            typeof GLOBAL_DEFAULT_USER_DOMAIN === "string" ? GLOBAL_DEFAULT_USER_DOMAIN : "",
+            window.location
+          );
           return;
         }
         // Other error (5xx, network issue) — surface it instead of rendering
