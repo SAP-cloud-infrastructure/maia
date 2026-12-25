@@ -35,7 +35,7 @@
     "@lezer/highlight": "^1.2.3",
     "@lezer/lr": "^1.4.8",
     "@rollup/plugin-node-resolve": "^16.0.3",
-    "rollup": "^4.62.2"
+    "rollup": "^5.0.0"
   },
   "peerDependencies": {
     "@lezer/highlight": "^1.1.2",
