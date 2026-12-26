@@ -13,7 +13,7 @@ require (
 	github.com/prometheus/common v0.74.0
 	github.com/prometheus/prometheus v0.316.0
 	github.com/rs/cors v1.11.1
-	github.com/sapcc/go-bits v0.0.0-20261210170130-49c6c2318063
+	github.com/sapcc/go-bits v0.0.0-20261217094930-27aad442566d
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
